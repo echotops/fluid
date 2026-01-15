@@ -46,6 +46,7 @@ function generator(h_vel, v_vel, smoke)
         v_vel[i, j] = 0
         smoke[i, j] = 0.5
     end
+    return h_vel, v_vel, smoke
 end
 
 # ------------------------------ Simulation ------------------------------ #
@@ -217,9 +218,9 @@ function simulate()
         global h_vel, v_vel, smoke, h_new, v_new, smoke_new
         h_vel, v_vel, smoke = generator(h_vel, v_vel, smoke)
 
-        relax(h_new, v_new, 10)
         advect_velocity(h_new, v_new, h_vel, v_vel, dt)
         advect_smoke(smoke_new, smoke, h_new, v_new, dt)
+        relax(h_new, v_new, 10)
 
         h_vel, h_new = h_new, h_vel
         v_vel, v_new = v_new, v_vel
