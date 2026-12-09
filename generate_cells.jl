@@ -5,27 +5,33 @@ This Julia script generates a grid of cells
 from an image
 
 contraflux
-1/15/2026
+12/9/2026
 """
 
 using FileIO
 using Images
 
-function image_to_cells(filepath, x_num, y_num)
-    cells = ones(x_num, y_num)
+"""
+Converts an image to an (x_num, y_num) grid of cells, 0 for solid and 1 for fluid.
 
-    img = FileIO.load(filepath)
-    img = float(channelview(img))
-    img = reverse(img; dims=2)
+Dark pixels are solid. The image is scaled to the grid, so its aspect ratio must match x_num / y_num.
+"""
+function image_to_cells(filepath, x_num, y_num, T=Float32)
+    img = float(channelview(FileIO.load(filepath)))
+    dark = 1 .- dropdims(sum(img[1:3, :, :], dims=1), dims=1) ./ 3
+    img_h, img_w = size(dark)
 
-    for i in 1:x_num, j in 1:y_num
-        v = img[:, j, i]
-        grey = sum(v)/3
-        grey = 1 - grey
-        if grey > 0.5
-            cells[i,j] = 0
-        end
+    @assert isapprox(img_w / img_h, x_num / y_num; rtol=0.01) "Image aspect ratio $(img_w)x$(img_h) ($(round(img_w / img_h, digits=3))) does not match x_num=$x_num, y_num=$y_num ($(round(x_num / y_num, digits=3)))"
+
+    # Resizing before thresholding keeps the edges smooth
+    if (img_w, img_h) != (x_num, y_num)
+        dark = imresize(dark, (y_num, x_num))
     end
 
+    # Flip so y increases upward, then index as [x, y]
+    dark = permutedims(reverse(dark; dims=1))
+
+    cells = ones(T, x_num, y_num)
+    cells[dark .> 0.5] .= 0
     return cells
 end
