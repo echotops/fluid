@@ -4,9 +4,9 @@ pressure_solver
 This Julia script finds the pressure that makes the velocity field
 divergence-free. It solves a sparse system with conjugate gradients,
 preconditioned by a multigrid V-cycle, and starts from the previous step's
-pressure.
+pressure, extrapolated by a fraction of its last change.
 
-It is included by fluid.jl, which defines T and the cell flags.
+It is included by fluid.jl, with T and the cell flags defined in sim.jl.
 
 For every active cell (fluid, with at least one fluid neighbor):
     (number of fluid neighbors) * pressure - (sum of neighbor pressures) = divergence
@@ -45,6 +45,7 @@ struct PressureSolver{M}
     direction::M
     matrix_direction::M
     column_sums::Vector{Float64}
+    previous::M
 end
 
 """
@@ -61,6 +62,9 @@ function for_rows(f, rows, threaded)
         end
     end
 end
+
+# Coarse levels smaller than this are faster to sweep on one thread
+is_large(level) = level.nx * level.ny > 40_000
 
 """
 Internal. Returns the number of fluid neighbors of a cell and whether it is active, meaning
@@ -154,7 +158,7 @@ function PressureSolver(flags; smallest_level=64)
             padded(coarse_nx, coarse_ny), padded(coarse_nx, coarse_ny)))
     end
 
-    return PressureSolver(levels, padded(nx, ny), padded(nx, ny), padded(nx, ny), padded(nx, ny), zeros(Float64, ny))
+    return PressureSolver(levels, padded(nx, ny), padded(nx, ny), padded(nx, ny), padded(nx, ny), zeros(Float64, ny), padded(nx, ny))
 end
 
 """
@@ -182,7 +186,7 @@ function smooth!(level::CoarseLevel, color)
     weight_y = level.weight_y
     inverse_diagonal = level.inverse_diagonal
     nx = level.nx
-    for_rows(level.ny, nx * level.ny > 40_000) do j
+    for_rows(level.ny, is_large(level)) do j
         start = (j % 2 == color) ? 2 : 1
         @inbounds for i in start:2:nx
             neighbors = weight_x[i,j] * solution[i,j+1] + weight_x[i+1,j] * solution[i+2,j+1] +
@@ -214,7 +218,7 @@ function smooth_from_zero!(level::CoarseLevel, color)
     rhs = level.rhs
     inverse_diagonal = level.inverse_diagonal
     nx = level.nx
-    for_rows(level.ny, nx * level.ny > 40_000) do j
+    for_rows(level.ny, is_large(level)) do j
         start = (j % 2 == color) ? 2 : 1
         @inbounds for i in start:2:nx
             solution[i+1,j+1] = rhs[i+1,j+1] * inverse_diagonal[i,j]
@@ -254,7 +258,7 @@ function smooth_corrected!(level::CoarseLevel, coarse, scale, color)
     inverse_diagonal = level.inverse_diagonal
     coarse_solution = coarse.solution
     nx = level.nx
-    for_rows(level.ny, nx * level.ny > 40_000) do j
+    for_rows(level.ny, is_large(level)) do j
         start = (j % 2 == color) ? 2 : 1
         @inbounds for i in start:2:nx
             left = solution[i,j+1] + scale * coarse_solution[(i >> 1) + 1, ((j + 1) >> 1) + 1]
@@ -290,7 +294,7 @@ Internal. Sets the coarse right-hand side to the residual summed over each 2x2 g
 function residual_restrict!(coarse::CoarseLevel, level)
     fine_nx, fine_ny = level.nx, level.ny
     coarse_rhs = coarse.rhs
-    for_rows(coarse.ny, coarse.nx * coarse.ny > 40_000) do J
+    for_rows(coarse.ny, is_large(coarse)) do J
         j1 = 2J - 1
         j2 = min(2J, fine_ny)
         @inbounds for I in 1:coarse.nx
@@ -360,6 +364,15 @@ function inner_product(solver::PressureSolver, a, b)
 end
 
 """
+Internal. Returns (A * x) for cell (i, j) of the finest level, which is zero for inactive cells.
+"""
+@inline function matrix_row(flags, x, i, j)
+    fluid_neighbors, active = active_cell(flags[i,j])
+    @inbounds neighbors = x[i,j+1] + x[i+2,j+1] + x[i+1,j] + x[i+1,j+2]
+    @inbounds return ifelse(active, T(fluid_neighbors) * x[i+1,j+1] - neighbors, zero(T))
+end
+
+"""
 Internal. Sets out = A * direction and returns direction . out.
 """
 function apply_matrix_dot!(solver::PressureSolver, out, direction)
@@ -370,9 +383,7 @@ function apply_matrix_dot!(solver::PressureSolver, out, direction)
     for_rows(level.ny, true) do j
         total = 0.0
         @inbounds for i in 1:nx
-            fluid_neighbors, active = active_cell(flags[i,j])
-            neighbors = direction[i,j+1] + direction[i+2,j+1] + direction[i+1,j] + direction[i+1,j+2]
-            value = ifelse(active, T(fluid_neighbors) * direction[i+1,j+1] - neighbors, zero(T))
+            value = matrix_row(flags, direction, i, j)
             out[i+1,j+1] = value
             total += Float64(direction[i+1,j+1]) * Float64(value)
         end
@@ -394,10 +405,7 @@ function initial_residual!(solver::PressureSolver, residual)
     for_rows(level.ny, true) do j
         total = 0.0
         @inbounds for i in 1:nx
-            fluid_neighbors, active = active_cell(flags[i,j])
-            neighbors = pressure[i,j+1] + pressure[i+2,j+1] + pressure[i+1,j] + pressure[i+1,j+2]
-            value = ifelse(active, T(fluid_neighbors) * pressure[i+1,j+1] - neighbors, zero(T))
-            r = divergence[i+1,j+1] - value
+            r = divergence[i+1,j+1] - matrix_row(flags, pressure, i, j)
             residual[i+1,j+1] = r
             total += Float64(r) * Float64(r)
         end
@@ -530,10 +538,28 @@ function apply_pressure_gradient!(solver::PressureSolver, vel_x, vel_y)
 end
 
 """
+Internal. Sets the first guess for the next solve to the last pressure plus a fraction of its change since the one before.
+"""
+function extrapolate_pressure!(solver::PressureSolver, fraction)
+    level = solver.levels[1]
+    pressure = solver.pressure
+    previous = solver.previous
+    nx = level.nx
+    for_rows(level.ny, true) do j
+        @inbounds for i in 1:nx
+            p = pressure[i+1,j+1]
+            pressure[i+1,j+1] = p + fraction * (p - previous[i+1,j+1])
+            previous[i+1,j+1] = p
+        end
+    end
+end
+
+"""
 Makes the velocity field divergence-free and returns the number of solver iterations.
 """
-function project_velocity!(solver::PressureSolver, vel_x, vel_y, tolerance, max_iterations)
+function project_velocity!(solver::PressureSolver, vel_x, vel_y, tolerance, max_iterations, extrapolation)
     compute_divergence!(solver, vel_x, vel_y)
+    extrapolate_pressure!(solver, extrapolation)
     iterations = solve!(solver, tolerance, max_iterations)
     apply_pressure_gradient!(solver, vel_x, vel_y)
     return iterations

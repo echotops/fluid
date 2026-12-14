@@ -4,7 +4,8 @@ naca
 This Julia script generates an image of a NACA 4-digit airfoil on a
 white canvas, which can be read by the fluid script as its cell grid.
 
-The result is a .png stored in ./imgs named {code}_{alpha}.png
+The result is a .png named {code}_{alpha}.png. sim.jl uses this to draw the geometry of
+each airfoil run.
 
 echotops
 12/9/2026
@@ -14,11 +15,6 @@ echotops
 
 using FileIO
 using Images
-
-# ------------------------------ Parameters ------------------------------ #
-
-const outline_points = 200 # Points along each surface of the airfoil
-const directory = "imgs" # Where the image is saved
 
 # ------------------------------ Airfoil ------------------------------ #
 
@@ -64,7 +60,8 @@ function in_polygon(xs, ys, x, y)
 end
 
 """
-Writes a black airfoil on a white canvas to {directory}/{code}_{alpha}.png and returns the path.
+Writes a black airfoil on a white canvas to {directory}/{code}_{alpha}.png and returns the path. The directory
+defaults to imgs.
 
 The NACA 4-digit code gives the airfoil, x_num and y_num are the canvas size in pixels, and alpha is the
 angle of attack in degrees, positive pitching the nose up into a flow from the left. The chord
@@ -78,12 +75,12 @@ julia> naca("2412", 1600, 800, 5, 400)
 "imgs/2412_5.png"
 ```
 """
-function naca(code, x_num, y_num, alpha, chord=x_num ÷ 5)
+function naca(code, x_num, y_num, alpha, chord=x_num ÷ 5; directory="imgs")
     code = lpad(string(code), 4, '0')
     @assert length(code) == 4 && all(isdigit, code) "NACA code must be 4 digits, got \"$code\""
     @assert code[1] == '0' || code[2] != '0' "NACA code \"$code\" has camber but no camber position"
 
-    xs, ys = naca_outline(code, outline_points)
+    xs, ys = naca_outline(code, airfoil_points)
 
     # Quarter chord to the pivot, rotate the nose up, then scale to pixels
     a = deg2rad(alpha)
@@ -102,12 +99,7 @@ function naca(code, x_num, y_num, alpha, chord=x_num ÷ 5)
     end
 
     mkpath(directory)
-    shown_alpha = alpha == round(alpha) ? Int(round(alpha)) : alpha
-    path = joinpath(directory, "$(code)_$(shown_alpha).png")
+    path = joinpath(directory, "$(code)_$(shortNumber(alpha)).png")
     save(path, RGB.(Gray.(img)))
     return path
 end
-
-naca(
-    "2412", 1600, 800, 5, 500
-)

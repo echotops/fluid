@@ -1,8 +1,7 @@
 """
 generate_cells
 
-This Julia script generates a grid of cells
-from an image
+This Julia script generates a grid of cells from an image, for the fluid script.
 
 contraflux
 12/9/2026
